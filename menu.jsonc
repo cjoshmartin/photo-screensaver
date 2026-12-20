@@ -1,0 +1,10 @@
+// Optional Omarchy menu entries. Paste these lines inside the { } of ~/.config/omarchy/extensions/omarchy-menu.jsonc
+
+  // Starts the photo screensaver instead of Omarchy's own.
+  "system.screensaver": {"action":"photo-screensaver"},
+
+  // Reopens the photos shown most recently, to report one seen while the screen was locked.
+  "system.last-photos": {"icon":"󰋚","label":"Last Photos","description":"Photo screensaver: go back to report a photo","action":"photo-screensaver last"},
+
+  // Leaves out photos with anyone who has no name in Immich.
+  "trigger.toggle.photo-named-only": {"icon":"󰀄","label":"Named People Only","description":"Photo screensaver: leave out photos with unnamed people","checked":"photo-screensaver named-only is-on","action":"photo-screensaver named-only"},

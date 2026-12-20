@@ -1,0 +1,9 @@
+[Unit]
+Description=Check more Immich photos in batches until enough are cleared
+
+[Timer]
+OnStartupSec=5min
+OnUnitInactiveSec=10min
+
+[Install]
+WantedBy=timers.target

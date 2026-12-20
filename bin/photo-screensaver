@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Photo screensaver: cleared photos from Immich, with keys to label them. See ~/.config/photo-screensaver/config.json
+#   photo-screensaver          start it now
+#   photo-screensaver last     go back to the photos shown most recently, to label one
+#   photo-screensaver idle     start it if the screensaver is allowed to run (used by the idle timer)
+#   photo-screensaver active   someone is back: close it unless they're labelling (used by the idle timer)
+#   photo-screensaver check    check more photos with the vision model now (add a number to limit how many)
+#   photo-screensaver named-only [on|off]   only show people who have a name in Immich; switches over if neither is given
+#   photo-screensaver status   how many photos are cleared and blocked
+set -uo pipefail
+APP="$HOME/.local/share/photo-screensaver"
+PIDFILE="${XDG_RUNTIME_DIR:?}/photo-screensaver.pid"
+WAITFILE="$XDG_RUNTIME_DIR/photo-screensaver.waiting"
+
+running() { [[ -f $PIDFILE ]] && pid=$(<"$PIDFILE") && grep -qz "$APP/saver.py" "/proc/$pid/cmdline" 2>/dev/null; }
+
+locked() { [[ $(omarchy-shell lock isLocked 2>/dev/null) == true ]]; }
+
+show() {
+  running && return
+  # The layer-shell library has to load before GTK's Wayland one
+  LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so python3 "$APP/saver.py" "${@:2}" &
+  echo $! >"$PIDFILE"
+  wait $!
+  local code=$?
+  rm -f "$PIDFILE"
+  # Nothing safe to show (Immich off, nothing cleared yet): use Omarchy's own screensaver
+  # (which can't show over a locked screen, so leave that as it is)
+  [[ $code -ne 3 && $code -ne 1 ]] || locked || omarchy-launch-screensaver ${1:+"$1"}
+}
+
+case "${1:-}" in
+  "" | force) show force ;;
+  last) show force last ;;
+  idle)
+    # Something is keeping the screen awake (stay-awake, a video): start once it lets go, unless someone's back first
+    echo $$ >"$WAITFILE"
+    while [[ $(omarchy-shell idle status 2>/dev/null | jq -r .enabled) == false ]]; do sleep 10; done
+    rm -f "$WAITFILE"
+    omarchy-toggle-enabled screensaver-off && exit 0
+    show
+    ;;
+  active)
+    if [[ -f $WAITFILE ]]; then
+      waiting=$(<"$WAITFILE"); rm -f "$WAITFILE"
+      grep -qz 'photo-screensaver' "/proc/$waiting/cmdline" 2>/dev/null && kill "$waiting"
+    fi
+    if running; then kill -USR1 "$pid"; else pkill -f '[/]usr/lib/omarchy-screensaver/omarchy-screensaver'; fi
+    exit 0
+    ;;
+  named-only)
+    config="$HOME/.config/photo-screensaver/config.json"
+    case "${2:-}" in
+      on) value=true ;;
+      off) value=false ;;
+      "") value=$(jq '.only_named_people | not' "$config") || exit 1 ;;
+      is-on) jq -e .only_named_people "$config" >/dev/null; exit ;;
+      *) echo "Use on or off" >&2; exit 2 ;;
+    esac
+    new=$(jq --argjson v "$value" '.only_named_people = $v' "$config") && printf '%s\n' "$new" >"$config" || exit 1
+    if [[ $value == true ]]; then text="On: photos with unnamed people are left out"; else text="Off: photos with unnamed people can be shown"; fi
+    echo "$text"
+    omarchy-notification-send "Photo screensaver" "$text" >/dev/null 2>&1 || true
+    ;;
+  check) exec python3 "$APP/screen.py" ${2:+"$2"} ;;
+  status)
+    cd "$APP" && exec python3 -c '
+from core import *
+s = Store(); c = config()
+print(s.cleared(check_version(c)), "photos cleared to show")
+for r, n in s.db.execute("SELECT reason, count(*) FROM checked WHERE ok=0 GROUP BY 1 ORDER BY 2 DESC"): print(n, "left out by the check:", r)
+for r, n in s.db.execute("SELECT reason, count(*) FROM blocked GROUP BY 1 ORDER BY 2 DESC"): print(n, "blocked:", r)
+n = s.db.execute("SELECT count(*) FROM pending").fetchone()[0]
+if n: print(n, "labels waiting to be saved to Immich")'
+    ;;
+  *) sed -n '2,9s/^# //p' "$0"; exit 2 ;;
+esac

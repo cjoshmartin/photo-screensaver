@@ -1,0 +1,10 @@
+[Unit]
+Description=Check more Immich photos for the photo screensaver
+
+[Service]
+Type=oneshot
+# Nothing to do until the Immich key is stored
+ExecCondition=/bin/sh -c 'secret-tool lookup service immich-screensaver >/dev/null'
+ExecStart=%h/.local/bin/photo-screensaver check
+Nice=15
+TimeoutStartSec=40min

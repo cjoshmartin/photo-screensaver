@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "josh.photo-screensaver",
+  "name": "Photo screensaver",
+  "version": "1.0.0",
+  "author": "Josh Martin",
+  "description": "Starts the Immich photo screensaver when the computer is idle, in place of Omarchy's own.",
+  "kinds": ["service"],
+  "entryPoints": { "service": "Service.qml" }
+}
