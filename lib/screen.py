@@ -1,7 +1,7 @@
 """Background check: pull random photos from Immich, skip any with hidden people or labels, and have the vision
 model clear the rest. Only cleared photos can ever be shown. Run by a timer, a batch at a time."""
 import fcntl, random, signal, sys, time
-from core import Immich, Store, STATE, Vision, api_key, check_version, config, private_text, read_here, verdict, why_not, ImmichError
+from core import Immich, Saved, Store, STATE, Vision, api_key, check_version, config, private_text, read_here, verdict, why_not, ImmichError
 
 
 def pause(error, drops):
@@ -26,7 +26,9 @@ def run(minutes=25, limit=None, log=print):
     except BlockingIOError:
         log("already running")
         return 0
-    im, ver = Immich(cfg["immich_url"], api_key()), check_version(cfg)
+    ver, saved = check_version(cfg), Saved()
+    saved.tidy(st, cfg, ver)            # before anything that needs a connection
+    im = Immich(cfg["immich_url"], api_key())
     try:
         st.send_pending(im)
     except ImmichError as e:
@@ -34,6 +36,11 @@ def run(minutes=25, limit=None, log=print):
     hidden = [p["id"] for p in im.people() if p["isHidden"] or p["id"] in st.hiding()]
     tags = [t["id"] for t in im.label_tags()]
     log(f"{len(hidden)} hidden people; {st.cleared(ver)} photos cleared so far")
+    if cfg["offline_photos"] > 0:
+        try:
+            log(f"{saved.refresh(im, st, cfg, ver, hidden)} photos kept here for when Immich can't be reached")
+        except ImmichError as e:
+            log(f"Photos kept here weren't all refreshed: {e}")
     end, done, empty = time.monotonic() + minutes * 60, 0, 0
     if st.cleared(ver) >= cfg["pool_target"]:
         return 0

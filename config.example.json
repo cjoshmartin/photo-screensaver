@@ -12,6 +12,7 @@
   "favor_people": 3,
   "locked_minutes": 60,
   "locked_minutes_battery": 10,
+  "offline_photos": 100,
   "pool_target": 5000,
   "hold_unmatched_faces": true,
   "only_named_people": false,

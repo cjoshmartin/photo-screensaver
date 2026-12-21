@@ -10,8 +10,8 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gtk4LayerShell", "1.0")
 from gi.repository import Gdk, GLib, GLibUnix, Gtk, Gtk4LayerShell as Layer  # noqa: E402
-from core import (HOME, LABELS, RUNTIME, Immich, ImmichError, Store, api_key, check_version,  # noqa: E402
-                  config, private_text, why_not)
+from core import (HOME, LABELS, RUNTIME, Immich, ImmichError, Saved, Store, api_key, check_version, fresh,  # noqa: E402
+                  config)
 
 CSS = """
 window { background: black; }
@@ -124,54 +124,111 @@ class Voice:
 
 
 class Feed(threading.Thread):
-    """Keeps a couple of photos ready. Each is re-checked with Immich as it's fetched."""
+    """Keeps a couple of photos ready. Each is re-checked with Immich as it's fetched. While Immich can't be
+    reached, they come from the ones saved on this computer instead."""
+
+    ASK_AGAIN = 60          # seconds between looking whether Immich is back
 
     def __init__(self, im, cfg, past=False):
         super().__init__(daemon=True)
         self.past = [] if past else None        # with "last": the photos shown most recently
         self.past_done = not past
         self.im, self.cfg, self.ready, self.error = im, cfg, queue.Queue(maxsize=2), None
+        self.saved, self.version, self.offline, self.asked = Saved(), check_version(cfg), False, 0
 
     def check(self, st, aid, thumbhash, people):
         """The photo if it may be shown right now, else None."""
-        asset, faces = self.im.asset(aid), self.im.faces(aid)
-        if asset.get("thumbhash") != thumbhash or why_not(asset, faces, self.cfg, people) or st.is_blocked(aid) \
-                or private_text(self.im.text(aid)):
-            return None
-        return {"asset": asset, "faces": faces, "people": people}
+        return fresh(self.im, st, self.cfg, aid, thumbhash, people)
+
+    def recheck(self, st, p):
+        """Once more, as it's about to show. Offline, only what's known here can be asked."""
+        a = p["asset"]
+        if not self.offline:
+            try:
+                now = self.check(st, a["id"], a.get("thumbhash"), p["people"])
+                return now and {**now, "jpeg": p["jpeg"]}
+            except ImmichError as e:
+                if not e.unreachable:
+                    raise
+                self.offline = True
+        return p if Saved.allowed({**p, "asset": {"people": [], **a}, "version": self.version}, st, self.cfg, self.version) else None
+
+    def look(self, st):
+        """Is Immich there? Asked at the start, and every minute while it isn't."""
+        self.asked = time.monotonic()
+        self.offline = not self.im.there()
+        if not self.offline:
+            try:
+                st.send_pending(self.im)
+            except ImmichError as e:
+                print("Labels still waiting to be saved:", e, file=sys.stderr)
 
     def run(self):
-        st, version = Store(), check_version(self.cfg)
-        try:
-            st.send_pending(self.im)
-        except ImmichError as e:
-            print("Labels still waiting to be saved:", e, file=sys.stderr)
+        st = Store()
+        self.look(st)
         if self.past is not None:
             try:
-                for aid, thumbhash, people in st.last_shown(check_version(self.cfg)):
-                    photo = self.check(st, aid, thumbhash, people)
-                    if photo:
-                        self.past.append({**photo, "jpeg": self.im.preview(aid)})
+                self.last(st)
             except ImmichError as e:
-                self.error = str(e)
+                self.offline = self.offline or e.unreachable
+                if self.offline:
+                    self.last(st)
+                else:
+                    self.error = str(e)
             self.past_done = True
         misses = 0
         while True:
+            if self.offline and time.monotonic() - self.asked > self.ASK_AGAIN:
+                self.look(st)
             try:
-                rows = st.pick(version, self.cfg)
-                got = 0
-                for aid, thumbhash, people in rows:
-                    photo = self.check(st, aid, thumbhash, people)
-                    if photo:
-                        photo["jpeg"] = self.im.preview(aid)
-                        got += 1
-                        self.ready.put(photo)
+                was = self.offline
+                got = self.from_saved(st) if was else self.from_immich(st)
+                if self.offline != was:
+                    continue
                 misses = 0 if got else misses + 1
-                if misses >= 3:
-                    raise ImmichError("no cleared photos to show")
+                if misses >= (1 if self.offline else 3):
+                    raise ImmichError("Immich can't be reached, and no photos are saved here" if self.offline
+                                      else "no cleared photos to show")
             except ImmichError as e:
+                if e.unreachable:
+                    self.offline, self.asked = True, time.monotonic()
+                    continue
                 self.error = str(e)
                 time.sleep(5)
+
+    def last(self, st):
+        self.past = []
+        here = {p["asset"]["id"]: p for p in self.saved.pick(st, self.cfg, self.version)} if self.offline else {}
+        for aid, thumbhash, people in st.last_shown(self.version):
+            if self.offline:
+                photo = here.get(aid) and self.saved.load(here[aid])
+            else:
+                photo = self.check(st, aid, thumbhash, people)
+                photo = photo and {**photo, "jpeg": self.im.preview(aid)}
+            if photo:
+                self.past.append(photo)
+
+    def from_immich(self, st):
+        got = 0
+        for aid, thumbhash, people in st.pick(self.version, self.cfg):
+            if self.offline:
+                break
+            photo = self.check(st, aid, thumbhash, people)
+            if photo:
+                self.ready.put({**photo, "jpeg": self.im.preview(aid)})
+                got += 1
+        return got
+
+    def from_saved(self, st):
+        got = 0
+        for p in self.saved.pick(st, self.cfg, self.version):
+            if not self.offline or time.monotonic() - self.asked > self.ASK_AGAIN:
+                break
+            photo = self.saved.load(p)
+            if photo:
+                self.ready.put(photo)
+                got += 1
+        return got or not self.offline or time.monotonic() - self.asked > self.ASK_AGAIN
 
 
 class Saver(Gtk.Application):
@@ -361,10 +418,7 @@ class Saver(Gtk.Application):
         while photo is None:
             try:
                 p = self.feed.ready.get_nowait()
-                a = p["asset"]
-                photo = self.feed.check(self.st, a["id"], a.get("thumbhash"), p["people"])
-                if photo:
-                    photo["jpeg"] = p["jpeg"]
+                photo = self.feed.recheck(self.st, p)
             except queue.Empty:
                 break
             except ImmichError as e:
@@ -532,13 +586,18 @@ class Saver(Gtk.Application):
         else:
             self.flag(KEYS[key])
 
+    def block(self, aid, label):
+        self.st.block(aid, label)
+        self.feed.saved.drop(aid)
+
     def flag(self, label):
         if not self.photo:
             return
         a = self.photo["asset"]
-        self.st.block(a["id"], label)               # blocked here first, whatever happens next
+        self.block(a["id"], label)               # blocked here first, whatever happens next
         near = self.st.block_near(a, self.cfg["near_minutes"]) if label in ("nudity", "private") else 0
         self.undo.append(("tag", a["id"], label))
+        self.drop_saved()
         self.draw(None)
         self.step(1)
         self.send([("add_tag", (a["id"], label))])
@@ -557,7 +616,7 @@ class Saver(Gtk.Application):
             todo = [("assign_face", (face, old))] if old else []
             if not old:
                 # Immich can't put a face back to "nobody", so keep the photo out instead
-                self.st.block(aid, "person")
+                self.block(aid, "person")
             if hid:
                 self.hidden.discard(hid)
                 self.st.sent("set_hidden", (hid,))
@@ -571,17 +630,19 @@ class Saver(Gtk.Application):
         if not self.photo:
             return
         try:
+            if self.feed.offline:
+                raise ImmichError("Immich can't be reached")
             self.faces = sorted(self.im.faces(self.photo["asset"]["id"]), key=lambda f: f["boundingBoxX1"])[:9]
             self.people = sorted(self.im.people(), key=lambda p: (not p["name"], p["name"].casefold()))
         except ImmichError as e:
             print(e, file=sys.stderr)
-            self.st.block(self.photo["asset"]["id"], "person")
+            self.block(self.photo["asset"]["id"], "person")
             self.draw(None)
             self.step(1)
             return self.voice.say("Immich can't be reached, so I only removed the photo.")
         if not self.faces:
             a = self.photo["asset"]
-            self.st.block(a["id"], "person")
+            self.block(a["id"], "person")
             self.undo.append(("tag", a["id"], "person"))
             self.draw(None)
             self.step(1)
@@ -683,7 +744,7 @@ class Saver(Gtk.Application):
         old = (face.get("person") or {}).get("id")
         gone = hide or t["isHidden"]
         if gone:
-            self.st.block(a["id"], "person")
+            self.block(a["id"], "person")
             if hide and t["id"]:
                 self.hide_here(t["id"])
         self.end_panel()
@@ -705,7 +766,7 @@ class Saver(Gtk.Application):
         face = self.face
         p = face.get("person")
         a = self.photo["asset"]
-        self.st.block(a["id"], "person")
+        self.block(a["id"], "person")
         if p:
             self.hide_here(p["id"])
         self.end_panel()
@@ -724,6 +785,11 @@ class Saver(Gtk.Application):
         """Applies at once, also to photos already fetched, and survives Immich being unreachable."""
         self.hidden.add(person_id)
         self.st.hide(person_id)
+        self.drop_saved()
+
+    def drop_saved(self):
+        """Take what was just reported off this computer too."""
+        self.feed.saved.tidy(self.st, self.cfg, self.feed.version, self.hidden)
 
     # ----- panel -----
     def show_panel(self, title, rows, foot, entry=False):

@@ -11,6 +11,7 @@ from pathlib import Path
 HOME = Path.home()
 CONFIG = Path(os.environ.get("PHOTO_SAVER_CONFIG", HOME / ".config/photo-screensaver/config.json"))
 STATE = Path(os.environ.get("PHOTO_SAVER_STATE", HOME / ".local/state/photo-screensaver"))
+CACHE = Path(os.environ.get("PHOTO_SAVER_CACHE", HOME / ".cache/photo-screensaver"))
 RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
 KEY_ATTRS = ["service", "immich-screensaver"]
 TAG_ROOT = "Screensaver"
@@ -31,6 +32,7 @@ DEFAULTS = {
     "favor_people": 3,              # photos with faces come up this many times as often; 1 for no preference
     "locked_minutes": 60,           # how long photos keep showing over the lock screen when plugged in,
     "locked_minutes_battery": 10,   # and on battery. Then the display turns off. 0 for never
+    "offline_photos": 100,          # how many to keep on this computer for when Immich can't be reached; 0 for none
     "pool_target": 5000,            # stop checking new photos once this many are cleared
     "hold_unmatched_faces": True,   # leave out photos with a face Immich hasn't matched to anyone
     "only_named_people": False,     # also leave out photos of people who have no name in Immich
@@ -49,6 +51,7 @@ def config():
 # ----- Immich ---------------------------------------------------------------------------------------------
 class ImmichError(Exception):
     status = None        # the HTTP status, when Immich answered at all
+    unreachable = False  # nothing answered, or only something in front of Immich
 
 
 def api_key():
@@ -77,13 +80,23 @@ class Immich:
                 data = r.read()
         except urllib.error.HTTPError as e:
             err = ImmichError(f"{method} {path.split('?')[0]}: HTTP {e.code} {e.read()[:200].decode(errors='replace')}")
-            err.status = e.code
+            err.status, err.unreachable = e.code, e.code in (502, 503, 504)
             raise err
         except (OSError, http.client.HTTPException) as e:
-            raise ImmichError(f"Immich can't be reached: {e}")
+            err = ImmichError(f"Immich can't be reached: {e}")
+            err.unreachable = True
+            raise err
         if raw:
             return data
         return json.loads(data) if data else None
+
+    def there(self):
+        """Whether Immich answers, without waiting long."""
+        try:
+            self.call("GET", "/server/ping", timeout=5)
+        except ImmichError as e:
+            return not e.unreachable
+        return True
 
     def people(self):
         out, page = [], 1
@@ -326,7 +339,7 @@ class Vision:
 
 # ----- local record ---------------------------------------------------------------------------------------
 class Store:
-    """What was checked and flagged, by photo id. No pictures are kept on this computer."""
+    """What was checked and flagged, by photo id. The pictures themselves are in Saved, if anywhere."""
 
     def __init__(self):
         STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -446,3 +459,128 @@ def taken(asset):
         return datetime.fromisoformat(asset["fileCreatedAt"].replace("Z", "+00:00")).timestamp()
     except (KeyError, ValueError, AttributeError):
         return None
+
+
+def fresh(im, st, cfg, aid, thumbhash, people):
+    """The photo, if Immich says right now that it may be shown, else None."""
+    asset, faces = im.asset(aid), im.faces(aid)
+    if asset.get("thumbhash") != thumbhash or why_not(asset, faces, cfg, people) or st.is_blocked(aid) \
+            or private_text(im.text(aid)):
+        return None
+    return {"asset": asset, "faces": faces, "people": people}
+
+
+# ----- photos kept for when Immich can't be reached -------------------------------------------------------
+class Saved:
+    """A few cleared photos on this computer, readable only by its user. Each is checked with Immich again about
+    every hour while it can be reached, and deleted as soon as it's found that it may not be shown."""
+    ASSET = ("id", "type", "isTrashed", "isOffline", "visibility", "isArchived", "thumbhash", "fileCreatedAt", "localDateTime")
+    FACE = ("id", "boundingBoxX1", "boundingBoxY1", "boundingBoxX2", "boundingBoxY2", "imageWidth", "imageHeight")
+
+    def all(self):
+        out = []
+        for f in CACHE.glob("*.json"):
+            try:
+                p = json.loads(f.read_text())
+                if f.with_suffix(".jpg").exists():
+                    out.append(p)
+            except (OSError, ValueError):
+                f.unlink(missing_ok=True)
+        return out
+
+    @staticmethod
+    def _write(path, data):
+        tmp = path.with_suffix(".part")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with open(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+
+    def put(self, photo, version, jpeg=None):
+        CACHE.mkdir(parents=True, exist_ok=True, mode=0o700)
+        a = photo["asset"]
+        who = lambda p: p and {k: p.get(k) for k in ("id", "name", "isHidden")}
+        keep = {"asset": {**{k: a.get(k) for k in self.ASSET},
+                          "tags": [{"value": t["value"]} for t in a.get("tags") or []],
+                          "people": [who(p) for p in a.get("people") or []],
+                          "exifInfo": {k: (a.get("exifInfo") or {}).get(k) for k in ("city", "state", "country")}},
+                "faces": [{**{k: f.get(k) for k in self.FACE}, "person": who(f.get("person"))} for f in photo["faces"]],
+                "people": photo["people"], "version": version, "saved": photo.get("saved") or time.time(),
+                "checked": time.time()}
+        if jpeg:
+            self._write(CACHE / f"{a['id']}.jpg", jpeg)
+        self._write(CACHE / f"{a['id']}.json", json.dumps(keep).encode())
+
+    def drop(self, aid):
+        for end in ("json", "jpg"):
+            (CACHE / f"{aid}.{end}").unlink(missing_ok=True)
+
+    @staticmethod
+    def allowed(p, st, cfg, version, hidden=()):
+        """What can be told without Immich."""
+        ids = {(f.get("person") or {}).get("id") for f in p["faces"]} | {q["id"] for q in p["asset"]["people"]}
+        return p["version"] == version and not st.is_blocked(p["asset"]["id"]) and not ids & {*hidden, *st.hiding()} \
+            and not why_not(p["asset"], p["faces"], cfg, p["people"])
+
+    def tidy(self, st, cfg, version, hidden=()):
+        for p in self.all():
+            if cfg["offline_photos"] <= 0 or not self.allowed(p, st, cfg, version, hidden):
+                self.drop(p["asset"]["id"])
+        for f in CACHE.glob("*.jpg"):
+            if not f.with_suffix(".json").exists():
+                f.unlink(missing_ok=True)
+
+    def pick(self, st, cfg, version):
+        """All that may be shown, in the same weighted order as photos from Immich."""
+        shown = dict(st.db.execute("SELECT id, shown_at FROM checked"))
+        rows = [p for p in self.all() if self.allowed(p, st, cfg, version)]
+        rows.sort(key=lambda p: random.random() ** (1 / weight(p["people"], taken(p["asset"]),
+                                                                shown.get(p["asset"]["id"]), cfg)), reverse=True)
+        return rows
+
+    def load(self, p):
+        """Ready to show, or None if it was deleted meanwhile."""
+        try:
+            return {**p, "jpeg": (CACHE / f"{p['asset']['id']}.jpg").read_bytes()}
+        except OSError:
+            return None
+
+    def refresh(self, im, st, cfg, version, hidden=(), seconds=300):
+        """Check what's here with Immich again, swap ones over a week old, and fill up. Returns how many are here."""
+        end = time.monotonic() + seconds
+        self.tidy(st, cfg, version, hidden)
+        for p in sorted(self.all(), key=lambda p: p["checked"]):
+            if time.time() - p["checked"] < 3600 or time.monotonic() > end:
+                break
+            a = p["asset"]
+            try:
+                now = fresh(im, st, cfg, a["id"], a["thumbhash"], p["people"])
+            except ImmichError as e:
+                if e.status not in (400, 404):      # those mean it was deleted from Immich
+                    raise
+                now = None
+            if now:
+                self.put({**now, "saved": p["saved"]}, version)
+            else:
+                self.drop(a["id"])
+        here = {p["asset"]["id"]: p["saved"] for p in self.all()}
+        old = sorted((i for i, t in here.items() if time.time() - t > 7 * 86400), key=here.get)
+        want = cfg["offline_photos"] - len(here) + len(old)
+        for aid, thumbhash, people in st.pick(version, cfg, 2 * cfg["offline_photos"]) if want > 0 else ():
+            if want <= 0 or time.monotonic() > end:
+                break
+            if aid in here:
+                continue
+            try:
+                photo = fresh(im, st, cfg, aid, thumbhash, people)
+                if photo:
+                    self.put(photo, version, im.preview(aid))
+                    want -= 1
+            except ImmichError as e:
+                if e.status not in (400, 404):
+                    raise
+        here = len(self.all())
+        for aid in old[:max(0, here - cfg["offline_photos"])]:
+            self.drop(aid)
+            here -= 1
+        return here

@@ -9,7 +9,7 @@ It leaves out:
 - IDs, personal documents and bank cards;
 - anything you've reported.
 
-Photos are checked by a vision model in [Ollama](https://ollama.com), on your computer or another one you own. Nothing is sent to an online service, and no photos are saved on the computer showing them.
+Photos are checked by a vision model in [Ollama](https://ollama.com), on your computer or another one you own. Nothing is sent to an online service. About 100 checked photos are kept on the computer showing them, so it still works when Immich can't be reached.
 
 > **It can miss things.** The vision model is small. In one test on real photos, it caught only half of those with words like "passport" or "debit" in them, which is why there's a separate text check. Its nudity check hasn't been measured on real photos. Don't rely on it where a wrong photo would do harm, and remember that photos also show while the screen is locked.
 
@@ -60,7 +60,7 @@ Reports are saved in Immich as tags under `Screensaver/`, and changes to people 
    photo-screensaver
    ```
 
-After that, more photos are checked in the background every few minutes. Until some are cleared, or when Immich can't be reached, Omarchy's own screensaver shows instead.
+After that, more photos are checked in the background every few minutes. Until some are cleared, Omarchy's own screensaver shows instead.
 
 The installer adds one line to `hyprland.lua` and turns off Omarchy's own screensaver timer in `shell.json`. It saves a copy of each first. The lock timer isn't changed.
 
@@ -95,6 +95,16 @@ When in doubt, a photo is left out. To be shown, it has to pass all of these:
 
 Immich's answers and text are checked again just before each photo is shown, so hiding someone takes effect right away. Reporting nudity or a document also blocks photos taken within 10 minutes of it.
 
+## When Immich can't be reached
+
+If there's no connection, photos come from a small set saved on this computer, and it looks for Immich again every minute. Reports still work: the photo is blocked and deleted here right away, and the tag is sent later. Changing who's in a photo needs a connection.
+
+- **Where they are:** `~/.cache/photo-screensaver`, readable only by your user account. They're ordinary picture files, so they're only as private as your disk. Exact locations aren't saved, only the town.
+- **Keeping them right:** the background check asks Immich about each one again about once an hour, and deletes any that may no longer be shown. It swaps them for others after a week.
+- **What it can't know:** if you hide someone or add a tag in Immich while this computer is offline, it can't tell until it's back online.
+
+Set `offline_photos` to `0` to keep none. They're deleted the next time the background check runs.
+
 ## Over the lock screen
 
 Photos carry on after the screen locks. They're only drawn on top of the real lock screen, so every key goes to the lock, and names and the report menu are hidden. The clock and the town where a photo was taken still show. Press a key or move the mouse before using a fingerprint reader.
@@ -119,6 +129,7 @@ These are in `~/.config/photo-screensaver/config.json`. The installer never over
 | `favor_recent_days` | How old a photo is when it comes up half as often as a new one. `0` treats all ages alike |
 | `favor_people` | How many times as often photos with faces come up |
 | `locked_minutes`, `locked_minutes_battery` | How long photos show over the lock screen, plugged in and on battery |
+| `offline_photos` | How many photos to keep on this computer for when Immich can't be reached. `0` for none |
 | `pool_target` | Stops checking once this many photos are cleared |
 | `hold_unmatched_faces` | Leaves out photos with a face Immich hasn't matched to anyone |
 | `only_named_people` | Leaves out people with no name in Immich |
@@ -137,7 +148,7 @@ These are in `~/.config/photo-screensaver/config.json`. The installer never over
 | `systemd/` | Runs the background check | `~/.config/systemd/user` |
 | `hypr/photo-screensaver.lua` | Lets photos show over the lock screen | `~/.config/hypr` |
 
-Which photos were checked and reported is kept in `~/.local/state/photo-screensaver`, by photo ID, without any pictures.
+Which photos were checked and reported is kept in `~/.local/state/photo-screensaver`, by photo ID, without any pictures. Saved photos are in `~/.cache/photo-screensaver`.
 
 ## Licence
 
