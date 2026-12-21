@@ -6,6 +6,8 @@
   "idle_seconds": 150,
   "slide_seconds": 30,
   "show_names": true,
+  "show_place": true,
+  "clock_format": "%-I:%M %p",
   "favor_recent_days": 365,
   "favor_people": 3,
   "locked_minutes": 60,

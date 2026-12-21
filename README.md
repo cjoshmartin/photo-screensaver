@@ -97,7 +97,7 @@ Immich's answers and text are checked again just before each photo is shown, so 
 
 ## Over the lock screen
 
-Photos carry on after the screen locks. They're only drawn on top of the real lock screen, so every key goes to the lock, and names and the report menu are hidden. Press a key or move the mouse before using a fingerprint reader.
+Photos carry on after the screen locks. They're only drawn on top of the real lock screen, so every key goes to the lock, and names and the report menu are hidden. The clock and the town where a photo was taken still show. Press a key or move the mouse before using a fingerprint reader.
 
 Anyone nearby can see the photos without unlocking. Set `locked_minutes` and `locked_minutes_battery` to `0` to stop that. Photos then close within a couple of seconds of locking.
 
@@ -113,7 +113,9 @@ These are in `~/.config/photo-screensaver/config.json`. The installer never over
 | `vision_model` | The Ollama model. Changing it rechecks every photo |
 | `idle_seconds` | How long before photos start |
 | `slide_seconds` | How long each photo stays up |
-| `show_names` | Shows who's in the photo, in the corner |
+| `show_names` | Shows who's in the photo, in the bottom left corner |
+| `show_place` | Shows the town where it was taken, if the photo has a location |
+| `clock_format` | The time, in the bottom right corner. `%H:%M` is 24-hour, and empty turns it off |
 | `favor_recent_days` | How old a photo is when it comes up half as often as a new one. `0` treats all ages alike |
 | `favor_people` | How many times as often photos with faces come up |
 | `locked_minutes`, `locked_minutes_battery` | How long photos show over the lock screen, plugged in and on battery |

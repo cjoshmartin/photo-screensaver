@@ -17,6 +17,7 @@ CSS = """
 window { background: black; }
 .hint { color: rgba(255,255,255,.75); font-size: 15px; padding: 8px 16px; background: rgba(0,0,0,.45); border-radius: 10px; }
 .names { color: white; font-size: 22px; padding: 8px 18px; background: rgba(0,0,0,.45); border-radius: 10px; }
+.clock { color: white; font-size: 40px; padding: 6px 20px; background: rgba(0,0,0,.45); border-radius: 10px; }
 .panel { background: rgba(15,15,18,.94); color: white; border-radius: 16px; padding: 26px; }
 .panel label { font-size: 20px; }
 .panel .title { font-size: 26px; font-weight: bold; }
@@ -45,6 +46,17 @@ def who_is_in(faces):
     if others:
         names.append("1 other" if others == 1 else f"{others} others")
     return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def taken_at(asset):
+    """"Kyoto, Japan", or "Portland, Oregon" in the US. Empty when the photo has no location."""
+    e = asset.get("exifInfo") or {}
+    country = e.get("country") or ""
+    if country.startswith("United States"):
+        parts = [e.get("city"), e.get("state") or country]
+    else:
+        parts = [e.get("city") or e.get("state"), country]
+    return ", ".join(dict.fromkeys(p for p in parts if p))
 
 
 def session_locked():
@@ -233,6 +245,9 @@ class Saver(Gtk.Application):
                                 wrap=True, xalign=0, max_width_chars=40, visible=False)
             w.names.add_css_class("names")
             over.add_overlay(w.names)
+            w.clock = Gtk.Label(halign=Gtk.Align.END, valign=Gtk.Align.END, margin_end=24, margin_bottom=14, visible=False)
+            w.clock.add_css_class("clock")
+            over.add_overlay(w.clock)
             if i == 0:
                 self.marks = Gtk.DrawingArea(can_target=False)
                 self.marks.set_draw_func(self.draw_marks)
@@ -261,6 +276,8 @@ class Saver(Gtk.Application):
             w.present()
             self.wins.append(w)
         GLib.timeout_add_seconds(2, self.watch_lock)
+        self.show_time()
+        GLib.timeout_add_seconds(1, self.show_time)
 
     def watch_lock(self):
         """Photos carry on over the lock screen (a Hyprland rule draws this window above it, without input)."""
@@ -283,7 +300,7 @@ class Saver(Gtk.Application):
             if self.mode != "show":
                 self.end_panel()                    # no names on a locked screen
             self.hint.set_visible(False)
-            self.show_names(None)
+            self.show_names(self.photo)
         if locked:
             over = time.monotonic() - self.locked_at > self.locked_minutes() * 60
             # The lock screen turns the display off five seconds in; undo that, or at the end leave it off
@@ -385,10 +402,25 @@ class Saver(Gtk.Application):
         self.marks.queue_draw()
 
     def show_names(self, photo):
-        text = who_is_in(photo["faces"]) if photo and self.cfg["show_names"] and not self.locked else ""
+        """Who and where, in the corner. Names stay off the lock screen."""
+        lines = []
+        if photo and not self.barred(photo):
+            if self.cfg["show_names"] and not self.locked:
+                lines.append(who_is_in(photo["faces"]))
+            if self.cfg["show_place"]:
+                lines.append(taken_at(photo["asset"]))
+        text = "\n".join(l for l in lines if l)
         for w in self.wins:
             w.names.set_label(text)
             w.names.set_visible(bool(text))
+
+    def show_time(self):
+        now = time.strftime(self.cfg["clock_format"])
+        for w in self.wins:
+            if w.clock.get_label() != now:
+                w.clock.set_label(now)
+                w.clock.set_visible(bool(now))
+        return bool(now)
 
     def rename(self, aid, face_id, person):
         """Keep the names right on photos already fetched, after a correction (or None to undo it)."""

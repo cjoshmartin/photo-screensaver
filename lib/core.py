@@ -25,6 +25,8 @@ DEFAULTS = {
     "vision_ssh": "",               # or user@host, to use the Ollama on another computer through SSH
     "vision_model": "qwen3.5:4b",
     "show_names": True,             # who is in the photo, in the corner; never over the lock screen
+    "show_place": True,             # where it was taken: the town, never the exact spot
+    "clock_format": "%-I:%M %p",    # the time now, as strftime writes it; "%H:%M" for 24 hours, "" for no clock
     "favor_recent_days": 365,       # a photo this old comes up half as often as a new one; 0 treats all ages alike
     "favor_people": 3,              # photos with faces come up this many times as often; 1 for no preference
     "locked_minutes": 60,           # how long photos keep showing over the lock screen when plugged in,
