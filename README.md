@@ -7,6 +7,7 @@ It leaves out:
 - people you've hidden in Immich;
 - nudity, smoking and middle fingers;
 - IDs, personal documents and bank cards;
+- screenshots;
 - anything you've reported.
 
 Photos are checked by a vision model in [Ollama](https://ollama.com), on your computer or another one you own. Nothing is sent to an online service. About 100 checked photos are kept on the computer showing them, so it still works when Immich can't be reached.
@@ -90,8 +91,9 @@ When in doubt, a photo is left out. To be shown, it has to pass all of these:
 
 1. **Immich:** nobody hidden is in it, every face is matched to someone, and it has no `Screensaver/` tag.
 2. **Text:** it doesn't have words found on IDs, cards and paperwork, a valid card number, or more than 15 words. The text comes from Immich and from `tesseract` on this computer.
-3. **The vision model:** it has to answer a plain "no" to every question. "Maybe" counts as yes.
-4. **Faces:** if the model sees people but Immich found no faces, it's left out, because one of them could be someone hidden.
+3. **The vision model:** it has to answer a plain "no" to every question. It also counts pets, so photos with them come up more often. "Maybe" counts as yes.
+4. **Screenshots:** files named like a screenshot, and PNGs no camera made, are left out. The vision model is asked too.
+5. **Faces:** if the model sees people but Immich found no faces, it's left out, because one of them could be someone hidden.
 
 Immich's answers and text are checked again just before each photo is shown, so hiding someone takes effect right away. Reporting nudity or a document also blocks photos taken within 10 minutes of it.
 
@@ -128,6 +130,7 @@ These are in `~/.config/photo-screensaver/config.json`. The installer never over
 | `clock_format` | The time, in the bottom right corner. `%H:%M` is 24-hour, and empty turns it off |
 | `favor_recent_days` | How old a photo is when it comes up half as often as a new one. `0` treats all ages alike |
 | `favor_people` | How many times as often photos with faces come up |
+| `favor_pets` | How many times as often photos with pets or other animals come up |
 | `locked_minutes`, `locked_minutes_battery` | How long photos show over the lock screen, plugged in and on battery |
 | `offline_photos` | How many photos to keep on this computer for when Immich can't be reached. `0` for none |
 | `pool_target` | Stops checking once this many photos are cleared |

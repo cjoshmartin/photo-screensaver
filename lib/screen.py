@@ -1,7 +1,7 @@
 """Background check: pull random photos from Immich, skip any with hidden people or labels, and have the vision
 model clear the rest. Only cleared photos can ever be shown. Run by a timer, a batch at a time."""
 import fcntl, random, signal, sys, time
-from core import Immich, Saved, Store, STATE, Vision, api_key, check_version, config, private_text, read_here, verdict, why_not, ImmichError
+from core import EXTRA_PROMPT, EXTRA_SCHEMA, count, extra_version, Immich, Saved, Store, STATE, Vision, api_key, check_version, config, private_text, read_here, verdict, why_not, ImmichError
 
 
 def pause(error, drops):
@@ -42,10 +42,33 @@ def run(minutes=25, limit=None, log=print):
         except ImmichError as e:
             log(f"Photos kept here weren't all refreshed: {e}")
     end, done, empty = time.monotonic() + minutes * 60, 0, 0
-    if st.cleared(ver) >= cfg["pool_target"]:
+    if st.cleared(ver) >= cfg["pool_target"] and not st.without_extras(ver, extra_version(cfg)):
         return 0
     counts, drops, again = {}, 0, st.stale(ver)
+    extras = extra_version(cfg)
     with Vision(cfg) as vision:
+        # Photos cleared before the screenshot and pet questions were added are asked those first
+        for aid in st.without_extras(ver, extras):
+            if time.monotonic() > end or (limit is not None and done >= limit):
+                break
+            try:
+                jpeg = im.preview(aid)
+                drops = 0
+            except ImmichError as e:
+                if e.status in (400, 404):              # gone from Immich: it won't be shown anyway
+                    st.set_extras(aid, extras, True, 0)
+                    continue
+                drops = pause(e, drops)
+                continue
+            try:
+                answer = vision.ask(jpeg, prompt=EXTRA_PROMPT, schema=EXTRA_SCHEMA)
+            except ValueError:
+                answer = {}
+            shot = answer.get("screenshot") != "no"
+            st.set_extras(aid, extras, shot, count(answer, "pets"))
+            key = "screenshot" if shot else "has pets" if count(answer, "pets") else "no pets"
+            counts[key] = counts.get(key, 0) + 1
+            done += 1
         while time.monotonic() < end and (limit is None or done < limit) and empty < 15:
             new = 0
             try:
@@ -81,10 +104,10 @@ def run(minutes=25, limit=None, log=print):
                     ok, reason = verdict(answer)
                 except ValueError:
                     answer, ok, reason = {}, False, "unreadable answer"
-                people = answer.get("people") if isinstance(answer.get("people"), int) else 0
+                people = count(answer, "people")
                 if ok and people and not faces:         # someone Immich couldn't recognise, maybe somebody hidden
                     ok, reason = False, why_not(asset, faces, cfg, people)
-                st.record(asset, ver, ok, reason, people)
+                st.record(asset, ver, ok, reason, people, count(answer, "pets"), extras)
                 counts[reason or "cleared"] = counts.get(reason or "cleared", 0) + 1
                 done += 1
                 new += 1

@@ -69,6 +69,9 @@ from core import *
 s = Store(); c = config()
 print(s.cleared(check_version(c)), "photos cleared to show")
 print(len(Saved().pick(s, c, check_version(c))), "of them saved here for when Immich can'"'"'t be reached")
+n = len(s.without_extras(check_version(c), extra_version(c)))
+if n: print(n, "of them still to be checked for screenshots and pets")
+print(s.db.execute("SELECT count(*) FROM checked WHERE ok=1 AND version=? AND pets>0", (check_version(c),)).fetchone()[0], "of them have pets")
 for r, n in s.db.execute("SELECT reason, count(*) FROM checked WHERE ok=0 GROUP BY 1 ORDER BY 2 DESC"): print(n, "left out by the check:", r)
 for r, n in s.db.execute("SELECT reason, count(*) FROM blocked GROUP BY 1 ORDER BY 2 DESC"): print(n, "blocked:", r)
 n = s.db.execute("SELECT count(*) FROM pending").fetchone()[0]

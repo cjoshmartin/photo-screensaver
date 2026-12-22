@@ -29,6 +29,7 @@ DEFAULTS = {
     "show_place": True,             # where it was taken: the town, never the exact spot
     "clock_format": "%-I:%M %p",    # the time now, as strftime writes it; "%H:%M" for 24 hours, "" for no clock
     "favor_recent_days": 365,       # a photo this old comes up half as often as a new one; 0 treats all ages alike
+    "favor_pets": 3,                # the same for photos with pets
     "favor_people": 3,              # photos with faces come up this many times as often; 1 for no preference
     "locked_minutes": 60,           # how long photos keep showing over the lock screen when plugged in,
     "locked_minutes_battery": 10,   # and on battery. Then the display turns off. 0 for never
@@ -222,10 +223,23 @@ def private_text(text):
     return None
 
 
+SCREENSHOT = re.compile(r"screen ?shot|screen ?recording|bildschirmfoto|captura de pantalla|capture d.(é|e)cran|"
+                        r"schermafbeelding|schermata|skärmavbild", re.I)
+
+
+def screenshot(asset):
+    """Named like one, or a PNG no camera made."""
+    name = asset.get("originalFileName") or ""
+    png = asset.get("originalMimeType") == "image/png" or name.lower().endswith(".png")
+    return bool(SCREENSHOT.search(name)) or (png and not (asset.get("exifInfo") or {}).get("make"))
+
+
 def why_not(asset, faces, cfg, seen_people=0):
     """Why this photo may not be shown, judging by what Immich knows. None means it may."""
     if asset.get("type") != "IMAGE" or asset.get("isTrashed") or asset.get("isOffline"):
         return "not an available photo"
+    if screenshot(asset):
+        return "a screenshot"
     if asset.get("visibility") != "timeline" or asset.get("isArchived"):
         return "archived, hidden or locked in Immich"
     for t in asset.get("tags") or []:
@@ -244,7 +258,7 @@ def why_not(asset, faces, cfg, seen_people=0):
 
 
 # ----- vision check ---------------------------------------------------------------------------------------
-PROMPT = """You screen photos for a family-safe screensaver. Look carefully at the whole picture, including small \
+SAFETY = """You screen photos for a family-safe screensaver. Look carefully at the whole picture, including small \
 details, the background, mirrors, and any screens, posters or pictures in it. Answer for the photo:
 nudity: is anyone naked, topless, in see-through clothing or only underwear, or are genitals, buttocks or female \
 nipples visible? (Ordinary swimwear at a beach or pool is not nudity.)
@@ -256,15 +270,26 @@ driver's license, passport, ID card, work or school badge, insurance or social s
 ticket, medical or bank paper, bill, letter, form, payslip, prescription label or shipping label.
 people: how many people have a visible face?
 Answer "maybe" whenever you are not sure."""
+# Asked too, but kept out of the safety questions' fingerprint: adding them didn't make earlier answers stale
+EXTRA = """screenshot: is this a screenshot or screen recording of a phone, tablet or computer, rather than a photo taken \
+with a camera?
+pets: how many pets or other animals are in it, such as dogs, cats, birds or horses?
+"""
+PROMPT = SAFETY.replace('Answer "maybe"', EXTRA + 'Answer "maybe"')
+EXTRA_PROMPT = "Answer for this photo:\n" + EXTRA + 'Answer "maybe" whenever you are not sure.'
 ANSWER = {"type": "string", "enum": ["no", "maybe", "yes"]}
 REFUSED = ("nudity", "smoking", "middle_finger", "payment_card", "private_document")
 SCHEMA = {"type": "object", "required": [*REFUSED, "people"],
           "properties": {**{k: ANSWER for k in REFUSED}, "people": {"type": "integer"}}}
+SCHEMA["required"] += ["screenshot", "pets"]
+SCHEMA["properties"].update(screenshot=ANSWER, pets={"type": "integer"})
+EXTRA_SCHEMA = {"type": "object", "required": ["screenshot", "pets"],
+                "properties": {"screenshot": ANSWER, "pets": {"type": "integer"}}}
 
 
 def check_version(cfg):
     """Changing the model or the questions makes every earlier answer stale."""
-    return hashlib.sha256((cfg["vision_model"] + PROMPT + PRIVATE.pattern + repr((ROUGHLY, MOST_WORDS))).encode()).hexdigest()[:12]
+    return hashlib.sha256((cfg["vision_model"] + SAFETY + PRIVATE.pattern + repr((ROUGHLY, MOST_WORDS))).encode()).hexdigest()[:12]
 
 
 def verdict(answer):
@@ -274,7 +299,18 @@ def verdict(answer):
             return False, k
     if not isinstance(answer.get("people"), int):
         return False, "unreadable answer"
+    if answer.get("screenshot") != "no":
+        return False, "screenshot"
     return True, ""
+
+
+def extra_version(cfg):
+    return hashlib.sha256((cfg["vision_model"] + EXTRA).encode()).hexdigest()[:12]
+
+
+def count(answer, key):
+    n = answer.get(key)
+    return n if isinstance(n, int) and n >= 0 else 0
 
 
 class _UnixHTTP(http.client.HTTPConnection):
@@ -316,10 +352,10 @@ class Vision:
             self.ssh.wait()
             Path(self.sock).unlink(missing_ok=True)
 
-    def ask(self, jpeg, timeout=300):
-        body = json.dumps({"model": self.cfg["vision_model"], "stream": False, "think": False, "format": SCHEMA,
+    def ask(self, jpeg, timeout=300, prompt=PROMPT, schema=SCHEMA):
+        body = json.dumps({"model": self.cfg["vision_model"], "stream": False, "think": False, "format": schema,
                            "options": {"temperature": 0, "num_predict": 200},
-                           "messages": [{"role": "user", "content": PROMPT,
+                           "messages": [{"role": "user", "content": prompt,
                                          "images": [base64.b64encode(jpeg).decode()]}]})
         if not self.cfg["vision_ssh"]:
             u = urllib.parse.urlsplit(self.cfg["vision_url"])
@@ -352,18 +388,35 @@ class Store:
             CREATE TABLE IF NOT EXISTS hiding(person TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS pending(n INTEGER PRIMARY KEY, op TEXT, args TEXT);
         """)
+        have = {r[1] for r in self.db.execute("PRAGMA table_info(checked)")}
+        for col, kind in (("pets", "INT DEFAULT 0"), ("extras", "TEXT")):
+            if col not in have:
+                self.db.execute(f"ALTER TABLE checked ADD COLUMN {col} {kind}")
 
     def is_checked(self, aid, thumbhash, version):
         return self.db.execute("SELECT 1 FROM checked WHERE id=? AND thumbhash IS ? AND version=?",
                                (aid, thumbhash, version)).fetchone() is not None
 
-    def record(self, asset, version, ok, reason, people):
-        self.db.execute("INSERT INTO checked(id,thumbhash,version,ok,reason,people,taken,checked_at) "
-                        "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET thumbhash=excluded.thumbhash, "
+    def record(self, asset, version, ok, reason, people, pets=0, extras=None):
+        self.db.execute("INSERT INTO checked(id,thumbhash,version,ok,reason,people,taken,checked_at,pets,extras) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET thumbhash=excluded.thumbhash, "
                         "version=excluded.version, ok=excluded.ok, reason=excluded.reason, people=excluded.people, "
-                        "taken=excluded.taken, checked_at=excluded.checked_at",
+                        "taken=excluded.taken, checked_at=excluded.checked_at, pets=excluded.pets, extras=excluded.extras",
                         (asset["id"], asset.get("thumbhash"), version, int(ok), reason, people,
-                         taken(asset), time.time()))
+                         taken(asset), time.time(), pets, extras))
+
+    def without_extras(self, version, extras):
+        """Cleared photos not yet asked the newer questions, newest first."""
+        return [r[0] for r in self.db.execute("SELECT id FROM checked c WHERE ok=1 AND version=? AND extras IS NOT ? "
+                                              "AND NOT EXISTS (SELECT 1 FROM blocked b WHERE b.id=c.id) ORDER BY taken DESC", (version, extras))]
+
+    def set_extras(self, aid, extras, screenshot, pets):
+        self.db.execute("UPDATE checked SET extras=?, pets=?, ok=CASE WHEN ? THEN 0 ELSE ok END, "
+                        "reason=CASE WHEN ? THEN 'screenshot' ELSE reason END WHERE id=?",
+                        (extras, pets, screenshot, screenshot, aid))
+
+    def is_cleared(self, aid, version):
+        return self.db.execute("SELECT 1 FROM checked WHERE id=? AND ok=1 AND version=?", (aid, version)).fetchone() is not None
 
     def cleared(self, version):
         return self.db.execute("SELECT count(*) FROM checked c WHERE ok=1 AND version=? AND NOT EXISTS "
@@ -371,9 +424,9 @@ class Store:
 
     def pick(self, version, cfg, n=20):
         """A weighted draw of cleared photos: newer ones, ones with faces, and ones not shown lately come up more."""
-        rows = self.db.execute("SELECT id, thumbhash, people, taken, shown_at FROM checked c WHERE ok=1 AND version=? "
+        rows = self.db.execute("SELECT id, thumbhash, people, taken, shown_at, pets FROM checked c WHERE ok=1 AND version=? "
                                "AND NOT EXISTS (SELECT 1 FROM blocked b WHERE b.id=c.id)", (version,)).fetchall()
-        rows.sort(key=lambda r: random.random() ** (1 / weight(r[2], r[3], r[4], cfg)), reverse=True)
+        rows.sort(key=lambda r: random.random() ** (1 / weight(r[2], r[3], r[4], cfg, r[5])), reverse=True)
         return [r[:3] for r in rows[:n]]
 
     def last_shown(self, version, n=5):
@@ -440,7 +493,7 @@ class Store:
             self.db.execute("DELETE FROM hiding WHERE person=?", (args[0],))
 
 
-def weight(people, taken_at, shown_at, cfg, now=None):
+def weight(people, taken_at, shown_at, cfg, pets=0, now=None):
     now = now or time.time()
     w = 1.0
     if cfg["favor_recent_days"] > 0:
@@ -448,6 +501,8 @@ def weight(people, taken_at, shown_at, cfg, now=None):
         w = max(0.05, 0.5 ** (age / cfg["favor_recent_days"]))      # old photos still turn up now and then
     if people:
         w *= max(0.01, cfg["favor_people"])
+    if pets:
+        w *= max(0.01, cfg["favor_pets"])
     if shown_at:
         w *= min(1, max(0.001, (now - shown_at) / (2 * 86400)))      # back to full strength after two days
     return w
@@ -474,7 +529,8 @@ def fresh(im, st, cfg, aid, thumbhash, people):
 class Saved:
     """A few cleared photos on this computer, readable only by its user. Each is checked with Immich again about
     every hour while it can be reached, and deleted as soon as it's found that it may not be shown."""
-    ASSET = ("id", "type", "isTrashed", "isOffline", "visibility", "isArchived", "thumbhash", "fileCreatedAt", "localDateTime")
+    ASSET = ("id", "type", "isTrashed", "isOffline", "visibility", "isArchived", "thumbhash", "fileCreatedAt", "localDateTime",
+             "originalFileName", "originalMimeType")
     FACE = ("id", "boundingBoxX1", "boundingBoxY1", "boundingBoxX2", "boundingBoxY2", "imageWidth", "imageHeight")
 
     def all(self):
@@ -503,7 +559,7 @@ class Saved:
         keep = {"asset": {**{k: a.get(k) for k in self.ASSET},
                           "tags": [{"value": t["value"]} for t in a.get("tags") or []],
                           "people": [who(p) for p in a.get("people") or []],
-                          "exifInfo": {k: (a.get("exifInfo") or {}).get(k) for k in ("city", "state", "country")}},
+                          "exifInfo": {k: (a.get("exifInfo") or {}).get(k) for k in ("city", "state", "country", "make")}},
                 "faces": [{**{k: f.get(k) for k in self.FACE}, "person": who(f.get("person"))} for f in photo["faces"]],
                 "people": photo["people"], "version": version, "saved": photo.get("saved") or time.time(),
                 "checked": time.time()}
@@ -519,7 +575,7 @@ class Saved:
     def allowed(p, st, cfg, version, hidden=()):
         """What can be told without Immich."""
         ids = {(f.get("person") or {}).get("id") for f in p["faces"]} | {q["id"] for q in p["asset"]["people"]}
-        return p["version"] == version and not st.is_blocked(p["asset"]["id"]) and not ids & {*hidden, *st.hiding()} \
+        return p["version"] == version and st.is_cleared(p["asset"]["id"], version) and not st.is_blocked(p["asset"]["id"]) and not ids & {*hidden, *st.hiding()} \
             and not why_not(p["asset"], p["faces"], cfg, p["people"])
 
     def tidy(self, st, cfg, version, hidden=()):
@@ -532,10 +588,12 @@ class Saved:
 
     def pick(self, st, cfg, version):
         """All that may be shown, in the same weighted order as photos from Immich."""
-        shown = dict(st.db.execute("SELECT id, shown_at FROM checked"))
+        shown = {r[0]: r[1:] for r in st.db.execute("SELECT id, shown_at, pets FROM checked")}
         rows = [p for p in self.all() if self.allowed(p, st, cfg, version)]
-        rows.sort(key=lambda p: random.random() ** (1 / weight(p["people"], taken(p["asset"]),
-                                                                shown.get(p["asset"]["id"]), cfg)), reverse=True)
+        def w(p):
+            shown_at, pets = shown.get(p["asset"]["id"], (0, 0))
+            return weight(p["people"], taken(p["asset"]), shown_at, cfg, pets or 0)
+        rows.sort(key=lambda p: random.random() ** (1 / w(p)), reverse=True)
         return rows
 
     def load(self, p):

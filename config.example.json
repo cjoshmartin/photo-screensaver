@@ -10,6 +10,7 @@
   "clock_format": "%-I:%M %p",
   "favor_recent_days": 365,
   "favor_people": 3,
+  "favor_pets": 3,
   "locked_minutes": 60,
   "locked_minutes_battery": 10,
   "offline_photos": 100,
