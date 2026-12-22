@@ -1,15 +1,17 @@
 """The photo screensaver window: cleared photos from Immich on every display, with keys to label what's showing.
 
-R reports a photo and asks what's wrong with it, U undoes, Left/Right previous/next. Anything else closes it.
+R reports a photo (asking which, when two or three are side by side) and what's wrong with it, U undoes, Left/Right previous/next. Anything else closes it.
 Labels are saved to Immich. Exit code 3 means there was nothing that could safely be shown.
 """
-import json, os, queue, signal, socket, subprocess, sys, threading, time
+import collections, json, os, queue, signal, socket, subprocess, sys, threading, time
 from pathlib import Path
 import gi
 gi.require_version("Gdk", "4.0")
+gi.require_version("Graphene", "1.0")
+gi.require_version("Gsk", "4.0")
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gtk4LayerShell", "1.0")
-from gi.repository import Gdk, GLib, GLibUnix, Gtk, Gtk4LayerShell as Layer  # noqa: E402
+from gi.repository import Gdk, GLib, GLibUnix, Graphene, Gsk, Gtk, Gtk4LayerShell as Layer  # noqa: E402
 from core import (HOME, LABELS, RUNTIME, Immich, ImmichError, Saved, Store, api_key, check_version, fresh,  # noqa: E402
                   config)
 
@@ -28,6 +30,123 @@ REPORT = [("n", "Nudity"), ("s", "Smoking"), ("m", "Middle finger"),
           ("d", "ID, personal document or bank card"), ("p", "A person: wrong name, or hide them")]
 KEYS = {"n": "nudity", "s": "smoking", "m": "middle_finger", "d": "private"}
 HINT = "R  report     ←  back     any other key closes"
+SIDES = {2: ("Left", "Right"), 3: ("Left", "Middle", "Right")}
+MOST_CROP = 0.4         # fill the space when no more than this much of a photo's width or height is cut off
+GAP = 6                 # pixels between photos side by side
+
+
+def size_of(jpeg):
+    """Width and height, read from a JPEG's header without decoding it."""
+    i = 2
+    while jpeg[:2] == b"\xff\xd8" and i + 9 < len(jpeg):
+        if jpeg[i] != 0xFF:
+            i += 1
+            continue
+        m = jpeg[i + 1]
+        if m == 0xFF:
+            i += 1
+        elif m in (0x01, 0xD8) or 0xD0 <= m <= 0xD7:
+            i += 2
+        elif 0xC0 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC):
+            return int.from_bytes(jpeg[i + 7:i + 9], "big"), int.from_bytes(jpeg[i + 5:i + 7], "big")
+        else:
+            i += 2 + int.from_bytes(jpeg[i + 2:i + 4], "big")
+    t = Gdk.Texture.new_from_bytes(GLib.Bytes.new(jpeg))       # not a JPEG
+    return t.get_width(), t.get_height()
+
+
+def cut(a, space):
+    """How much of a photo shaped a (width / height) is lost filling a space of that shape."""
+    return 1 - min(a, space) / max(a, space)
+
+
+def columns(size, screen):
+    """How many photos like this one fill the screen best side by side: 1 for landscape, 2 or 3 for portrait."""
+    a = size[0] / size[1]
+    return min((1, 2, 3), key=lambda n: cut(a, screen / n) + n * 1e-6)
+
+
+def cell(i, n, w, h):
+    """Where the i-th of n photos side by side goes: x, y, width, height."""
+    gap = GAP if n > 1 else 0
+    cw = (w - gap * (n - 1)) / n
+    return i * (cw + gap), 0, cw, h
+
+
+def crop(size, faces, space):
+    """The part of the photo to show in a space of that shape (x, y, w, h), kept on the faces. All of it if filling
+    the space would cut off too much."""
+    tw, th = size
+    a = tw / th
+    if cut(a, space) > MOST_CROP:
+        return 0, 0, tw, th
+    boxes = [(f["boundingBoxX1"] * tw / f["imageWidth"], f["boundingBoxY1"] * th / f["imageHeight"],
+              f["boundingBoxX2"] * tw / f["imageWidth"], f["boundingBoxY2"] * th / f["imageHeight"])
+             for f in faces if f.get("imageWidth") and f.get("imageHeight")]
+    if a > space:                                   # wider than the space: cut the sides
+        w = th * space
+        mid = (min(b[0] for b in boxes) + max(b[2] for b in boxes)) / 2 if boxes else tw / 2
+        return max(0, min(tw - w, mid - w / 2)), 0, w, th
+    h = tw / space                                  # taller: cut top and bottom, keeping a little more of the top
+    mid = (min(b[1] for b in boxes) + max(b[3] for b in boxes)) / 2 if boxes else th * 0.42
+    return 0, max(0, min(th - h, mid - h / 2)), tw, h
+
+
+def fit(size, faces, box):
+    """Where to draw the whole photo (x, y, scale) so the part chosen by crop fills the box, centred."""
+    bx, by, bw, bh = box
+    x, y, w, h = crop(size, faces, bw / bh)
+    k = min(bw / w, bh / h)
+    return bx + (bw - w * k) / 2 - x * k, by + (bh - h * k) / 2 - y * k, k
+
+
+class Grouper:
+    """Puts photos into slides: landscape ones alone, portrait ones two or three side by side.
+    A portrait photo waits for company for at most two slides, then shows with what there is."""
+
+    def __init__(self):
+        self.held, self.waited = [], 0
+
+    def add(self, p):
+        if p["cols"] == 1:
+            out = [self.flush_one()] if self.held and self.waited >= 2 else []
+            self.waited += bool(self.held)
+            return out + [[p]]
+        self.held.append(p)                         # the first one waiting decides how many go side by side
+        return [self.flush_one()] if len(self.held) >= self.held[0]["cols"] else []
+
+    def flush_one(self):
+        group, self.held = self.held[:self.held[0]["cols"]], self.held[self.held[0]["cols"]:]
+        self.waited = 0
+        return group
+
+    def flush(self):
+        out = []
+        while self.held:
+            out.append(self.flush_one())
+        return out
+
+
+class Slide(Gtk.Widget):
+    """One to three photos side by side, each filling its part of the screen."""
+
+    def __init__(self):
+        super().__init__(hexpand=True, vexpand=True)
+        self.items = []
+
+    def show(self, items):
+        self.items = items
+        self.queue_draw()
+
+    def do_snapshot(self, s):
+        w, h = self.get_width(), self.get_height()
+        for i, (tex, faces) in enumerate(self.items):
+            box = cell(i, len(self.items), w, h)
+            size = tex.get_width(), tex.get_height()
+            x, y, k = fit(size, faces, box)
+            s.push_clip(Graphene.Rect().init(*box))
+            s.append_scaled_texture(tex, Gsk.ScalingFilter.TRILINEAR, Graphene.Rect().init(x, y, size[0] * k, size[1] * k))
+            s.pop()
 
 
 def who_is_in(faces):
@@ -133,7 +252,7 @@ class Feed(threading.Thread):
         super().__init__(daemon=True)
         self.past = [] if past else None        # with "last": the photos shown most recently
         self.past_done = not past
-        self.im, self.cfg, self.ready, self.error = im, cfg, queue.Queue(maxsize=2), None
+        self.im, self.cfg, self.ready, self.error = im, cfg, queue.Queue(maxsize=3), None
         self.saved, self.version, self.offline, self.asked = Saved(), check_version(cfg), False, 0
 
     def check(self, st, aid, thumbhash, people):
@@ -199,7 +318,7 @@ class Feed(threading.Thread):
     def last(self, st):
         self.past = []
         here = {p["asset"]["id"]: p for p in self.saved.pick(st, self.cfg, self.version)} if self.offline else {}
-        for aid, thumbhash, people in st.last_shown(self.version):
+        for aid, thumbhash, people in st.last_shown(self.version, 9):
             if self.offline:
                 photo = here.get(aid) and self.saved.load(here[aid])
             else:
@@ -241,10 +360,25 @@ class Saver(Gtk.Application):
         self.mode, self.pointer, self.last_key, self.started, self.code = "show", None, 0, time.monotonic(), 0
         self.hidden = self.st.hiding()      # people hidden while this is running, or not yet saved
         self.people, self.sending, self.loading = [], threading.Lock(), False
+        self.chosen, self.grouper, self.coming, self.aspect = None, Grouper(), collections.deque(), 16 / 9
+
+    @property
+    def slide(self):
+        """The photos up now, less any flagged since."""
+        return self.visible(self.pos)
+
+    def visible(self, i):
+        return [p for p in self.history[i] if not self.barred(p)] if 0 <= i < len(self.history) else []
+
+    def spoiled(self):
+        """Is a photo up that has since been flagged, or nothing at all?"""
+        return not self.slide or len(self.slide) < len(self.history[self.pos])
 
     @property
     def photo(self):
-        return self.history[self.pos] if 0 <= self.pos < len(self.history) else None
+        """The photo being reported: the one picked, or the only one up."""
+        s = self.slide
+        return self.chosen if self.chosen is not None else s[0] if len(s) == 1 else None
 
     # ----- windows -----
     def do_activate(self):
@@ -261,8 +395,12 @@ class Saver(Gtk.Application):
         if self.feed.past_done and (self.feed.past or not self.feed.ready.empty()):
             self.build()
             if self.feed.past:
-                self.history, self.pos = list(self.feed.past), len(self.feed.past) - 1
-                self.draw(self.photo)
+                g = Grouper()
+                for p in self.feed.past:
+                    self.measure(p)
+                self.history = [s for p in self.feed.past for s in g.add(p)] + g.flush()
+                self.pos = len(self.history) - 1
+                self.draw(self.slide)
                 self.schedule()
             else:
                 self.step(1)
@@ -280,6 +418,8 @@ class Saver(Gtk.Application):
         display = Gdk.Display.get_default()
         Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         monitors = display.get_monitors()
+        g = monitors.get_item(0).get_geometry()
+        self.aspect = g.width / g.height if g.width and g.height else 16 / 9
         for i in range(monitors.get_n_items()):
             w = Gtk.ApplicationWindow(application=self, title="Photo screensaver")
             w.set_cursor(Gdk.Cursor.new_from_name("none"))
@@ -293,14 +433,12 @@ class Saver(Gtk.Application):
             Layer.set_keyboard_mode(w, Layer.KeyboardMode.EXCLUSIVE if i == 0 and not self.locked else Layer.KeyboardMode.NONE)
             over = Gtk.Overlay()
             w.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=900)
-            w.pics = [Gtk.Picture(content_fit=Gtk.ContentFit.CONTAIN) for _ in range(2)]
+            w.pics = [Slide() for _ in range(2)]
             w.turn = 0
             for n, p in enumerate(w.pics):
                 w.stack.add_named(p, str(n))
             over.set_child(w.stack)
-            w.names = Gtk.Label(halign=Gtk.Align.START, valign=Gtk.Align.END, margin_start=24, margin_bottom=14,
-                                wrap=True, xalign=0, max_width_chars=40, visible=False)
-            w.names.add_css_class("names")
+            w.names = Gtk.Box(homogeneous=True, spacing=GAP, can_target=False)     # one column per photo up
             over.add_overlay(w.names)
             w.clock = Gtk.Label(halign=Gtk.Align.END, valign=Gtk.Align.END, margin_end=24, margin_bottom=14, visible=False)
             w.clock.add_css_class("clock")
@@ -357,7 +495,7 @@ class Saver(Gtk.Application):
             if self.mode != "show":
                 self.end_panel()                    # no names on a locked screen
             self.hint.set_visible(False)
-            self.show_names(self.photo)
+            self.show_names(self.slide)
         if locked:
             over = time.monotonic() - self.locked_at > self.locked_minutes() * 60
             # The lock screen turns the display off five seconds in; undo that, or at the end leave it off
@@ -392,81 +530,107 @@ class Saver(Gtk.Application):
     def step(self, by):
         if by < 0:
             i = self.pos - 1
-            while i >= 0 and self.barred(self.history[i]):
+            while i >= 0 and not self.visible(i):
                 i -= 1
             if i >= 0:
                 self.pos = i
-                self.draw(self.photo)
+                self.draw(self.slide)
         else:
             i = self.pos + 1
-            while i < len(self.history) and self.barred(self.history[i]):
+            while i < len(self.history) and not self.visible(i):
                 i += 1
             if i < len(self.history):
                 self.pos = i
-                self.draw(self.photo)
+                self.draw(self.slide)
             else:
-                if self.photo and self.barred(self.photo):
+                if self.history and self.spoiled():
                     self.draw(None)                 # never leave a flagged photo up while the next one loads
                 if not self.loading:
                     self.loading = True
                     threading.Thread(target=self.load_next, daemon=True).start()
         self.schedule()
 
-    def load_next(self):
-        """In the background: take the next ready photo, asking Immich about it once more as it's about to show."""
-        photo = None
-        while photo is None:
-            try:
-                p = self.feed.ready.get_nowait()
-                photo = self.feed.recheck(self.st, p)
-            except queue.Empty:
-                break
-            except ImmichError as e:
-                print("Immich:", e, file=sys.stderr, flush=True)
-                break
-        GLib.idle_add(self.show_next, photo)
+    def measure(self, p):
+        p["size"] = size_of(p["jpeg"])
+        p["cols"] = columns(p["size"], self.aspect)
+        return p
 
-    def show_next(self, photo):
+    def load_next(self):
+        """In the background: put the next slide together from the ready photos, asking Immich about each once more
+        as it's about to show. A portrait photo waits a few seconds for another to go beside it."""
+        try:
+            while not self.coming:
+                try:
+                    p = self.feed.ready.get(timeout=4) if self.grouper.held else self.feed.ready.get_nowait()
+                except queue.Empty:
+                    if self.grouper.held:
+                        self.coming.append(self.grouper.flush_one())
+                    break
+                p = self.feed.recheck(self.st, p)
+                if p:
+                    self.coming.extend(self.grouper.add(self.measure(p)))
+        except (ImmichError, GLib.Error) as e:
+            print("Immich:", e, file=sys.stderr, flush=True)
+        GLib.idle_add(self.show_next, self.coming.popleft() if self.coming else [])
+
+    def show_next(self, slide):
         self.loading = False
-        if photo and not self.barred(photo):
-            self.history = self.history[-19:] + [photo]
+        slide = [p for p in slide if not self.barred(p)]
+        if slide:
+            self.history = self.history[-19:] + [slide]
             self.pos = len(self.history) - 1
             if self.mode != "show":
                 self.pos -= 1                       # someone is labelling: keep theirs up, this one is next
             else:
-                self.st.shown(photo["asset"]["id"])
-                self.draw(photo)
-        elif not self.photo or self.barred(self.photo):
+                for p in slide:
+                    self.st.shown(p["asset"]["id"])
+                self.draw(slide)
+        elif self.spoiled():
             GLib.timeout_add(1000, lambda: self.mode == "show" and self.step(1))    # the screen is black: try again
         return False
 
-    def draw(self, photo, at_once=False):
-        try:
-            tex = Gdk.Texture.new_from_bytes(GLib.Bytes.new(photo["jpeg"])) if photo else None
-        except GLib.Error:
-            tex = None
+    def draw(self, slide, at_once=False):
+        self.chosen, items = None, []
+        for p in slide or ():
+            try:
+                items.append((Gdk.Texture.new_from_bytes(GLib.Bytes.new(p["jpeg"])), p["faces"]))
+            except GLib.Error:
+                pass
         for w in self.wins:
             w.turn ^= 1
-            w.pics[w.turn].set_paintable(tex)
-            w.stack.set_transition_duration(0 if at_once or photo is None else 900)
+            w.pics[w.turn].show(items)
+            w.stack.set_transition_duration(0 if at_once or not items else 900)
             w.stack.set_visible_child_name(str(w.turn))
-            if at_once or photo is None:
-                w.pics[w.turn ^ 1].set_paintable(None)
-        self.show_names(photo)
+            if at_once or not items:
+                w.pics[w.turn ^ 1].show([])
+        self.show_names(slide or [])
         self.marks.queue_draw()
 
-    def show_names(self, photo):
-        """Who and where, in the corner. Names stay off the lock screen."""
-        lines = []
-        if photo and not self.barred(photo):
-            if self.cfg["show_names"] and not self.locked:
-                lines.append(who_is_in(photo["faces"]))
-            if self.cfg["show_place"]:
-                lines.append(taken_at(photo["asset"]))
-        text = "\n".join(l for l in lines if l)
+    def caption(self, photo):
+        parts = []
+        if self.cfg["show_names"] and not self.locked:
+            parts.append(who_is_in(photo["faces"]))
+        if self.cfg["show_place"]:
+            parts.append(taken_at(photo["asset"]))
+        return [x for x in parts if x]
+
+    def show_names(self, slide):
+        """Who and where, on each photo: the first at the bottom, the next at the top, and so on.
+        Names stay off the lock screen."""
+        slide = [p for p in slide if not self.barred(p)]
         for w in self.wins:
-            w.names.set_label(text)
-            w.names.set_visible(bool(text))
+            while c := w.names.get_first_child():
+                w.names.remove(c)
+            for i, p in enumerate(slide):
+                text = "\n".join(self.caption(p))
+                top = i % 2 == 1
+                under_clock = not top and i == len(slide) - 1 and len(slide) > 1
+                label = Gtk.Label(label=text, visible=bool(text), wrap=True, xalign=0, halign=Gtk.Align.START,
+                                  valign=Gtk.Align.START if top else Gtk.Align.END, margin_start=24,
+                                  margin_top=14, margin_bottom=100 if under_clock else 14,
+                                  max_width_chars=40 if len(slide) == 1 else 28)
+                label.add_css_class("names")
+                w.names.append(label)
 
     def show_time(self):
         now = time.strftime(self.cfg["clock_format"])
@@ -478,7 +642,7 @@ class Saver(Gtk.Application):
 
     def rename(self, aid, face_id, person):
         """Keep the names right on photos already fetched, after a correction (or None to undo it)."""
-        for p in self.history:
+        for p in (p for s in self.history for p in s):
             for f in p["faces"] if p["asset"]["id"] == aid else ():
                 if f["id"] == face_id:
                     if person:
@@ -486,8 +650,8 @@ class Saver(Gtk.Application):
                         f["person"] = person
                     elif "was" in f:
                         f["person"] = f.pop("was")
-        if self.photo and self.photo["asset"]["id"] == aid and not self.barred(self.photo):
-            self.show_names(self.photo)
+        if any(p["asset"]["id"] == aid for p in self.slide):
+            self.show_names(self.slide)
 
     # ----- input -----
     def on_motion(self, _c, x, y):
@@ -562,15 +726,30 @@ class Saver(Gtk.Application):
                 GLib.idle_add(done, out)
         threading.Thread(target=work, daemon=False).start()
 
-    def report(self):
-        """One key opens this; what's wrong with the photo is picked here."""
-        if not self.photo:
+    def report(self, which=None):
+        """One key opens this; what's wrong with the photo is picked here. With photos side by side, which one first."""
+        s = self.slide
+        if not s:
             return
+        if len(s) > 1 and which is None:
+            self.mode, self.pick, self.chosen = "which", 0, None
+            self.show_panel("Which photo?", [], "Press its number, or use the arrows and Enter. Escape cancels.")
+            self.move_which(0)
+            return self.voice.say("Which photo? " + ", ".join(f"{i + 1}, {side}" for i, side in
+                                                               enumerate(SIDES[len(s)])) + ". Escape cancels.")
+        self.chosen = s[which] if len(s) > 1 else None
         self.mode, self.pick = "report", 0
         self.choices = REPORT + ([("u", "Undo the last report")] if self.undo else [])
         self.show_panel("What's wrong with this photo?", [], "Press a letter, or use the arrows and Enter. Escape cancels.")
         self.move_choice(0)
         self.voice.say("Report this photo. " + " ".join(f"{k.upper()}, {t}." for k, t in self.choices) + " Escape cancels.")
+
+    def move_which(self, by):
+        sides = SIDES[len(self.slide)]
+        self.pick = (self.pick + by) % len(sides)
+        self.fill([f"{i + 1}   {side}" for i, side in enumerate(sides)], self.pick)
+        self.panel.queue_resize()
+        self.marks.queue_draw()
 
     def move_choice(self, by):
         self.pick = (self.pick + by) % len(self.choices)
@@ -692,6 +871,16 @@ class Saver(Gtk.Application):
             self.end_panel()
             self.voice.say("Cancelled.")
             return True
+        if self.mode == "which":
+            n = len(self.slide)
+            if name in ("down", "up", "left", "right"):
+                self.move_which(1 if name in ("down", "right") else -1)
+                self.voice.say(SIDES[n][self.pick])
+            elif name in ("return", "kp_enter"):
+                self.report(self.pick)
+            elif name[-1:].isdigit() and 1 <= int(name[-1]) <= n:
+                self.report(int(name[-1]) - 1)
+            return True
         if self.mode == "report":
             if name in ("down", "up"):
                 self.move_choice(1 if name == "down" else -1)
@@ -806,6 +995,10 @@ class Saver(Gtk.Application):
         self.list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self.panel.append(self.list)
         self.fill(rows)
+        s = self.slide
+        right = self.photo is not None and len(s) > 1 and any(p is self.photo for p in s[len(s) // 2 + len(s) % 2:])
+        self.panel.set_halign(Gtk.Align.START if right else Gtk.Align.END)
+        self.panel.set_margin_start(40 if right else 0)
         if foot:
             self.panel.append(Gtk.Label(label=foot, xalign=0, wrap=True, max_width_chars=44))
         self.panel.set_visible(True)
@@ -831,26 +1024,46 @@ class Saver(Gtk.Application):
         self.schedule()
 
     def draw_marks(self, _area, cr, w, h):
-        """Number the faces while asking about them."""
-        if self.mode not in ("face", "name") or not self.photo:
+        """Number the photos while asking which, and the faces while asking whose."""
+        s = self.slide
+        if self.mode == "which":
+            for i in range(len(s)):
+                x, y, cw, ch = cell(i, len(s), w, h)
+                if i == self.pick:
+                    cr.set_source_rgba(1, .85, .2, 1)
+                    cr.set_line_width(8)
+                    cr.rectangle(x + 4, y + 4, cw - 8, ch - 8)
+                    cr.stroke()
+                cr.set_source_rgba(0, 0, 0, .55)
+                cr.arc(x + cw / 2, 90, 46, 0, 6.2832)
+                cr.fill()
+                cr.set_source_rgba(1, .85, .2, 1 if i == self.pick else .7)
+                cr.set_font_size(56)
+                ext = cr.text_extents(str(i + 1))
+                cr.move_to(x + cw / 2 - ext.width / 2 - ext.x_bearing, 90 + ext.height / 2)
+                cr.show_text(str(i + 1))
             return
-        a = self.faces[0]
-        iw, ih = a["imageWidth"], a["imageHeight"]
-        if not iw or not ih:
+        photo = self.photo
+        if self.mode not in ("face", "name") or photo is None or not any(p is photo for p in s):
             return
-        k = min(w / iw, h / ih)
-        ox, oy = (w - iw * k) / 2, (h - ih * k) / 2
+        box = cell([i for i, p in enumerate(s) if p is photo][0], len(s), w, h)
+        size = photo.get("size") or size_of(photo["jpeg"])
+        ox, oy, k = fit(size, photo["faces"], box)
+        cr.rectangle(*box)
+        cr.clip()
         for i, f in enumerate(self.faces):
+            if not f.get("imageWidth") or not f.get("imageHeight"):
+                continue
+            sx, sy = size[0] / f["imageWidth"] * k, size[1] / f["imageHeight"] * k
             on = self.face is None or f is self.face
-            x, y = ox + f["boundingBoxX1"] * k, oy + f["boundingBoxY1"] * k
+            x, y = ox + f["boundingBoxX1"] * sx, oy + f["boundingBoxY1"] * sy
             cr.set_source_rgba(1, .85, .2, 1 if on else .25)
             cr.set_line_width(4)
-            cr.rectangle(x, y, (f["boundingBoxX2"] - f["boundingBoxX1"]) * k, (f["boundingBoxY2"] - f["boundingBoxY1"]) * k)
+            cr.rectangle(x, y, (f["boundingBoxX2"] - f["boundingBoxX1"]) * sx, (f["boundingBoxY2"] - f["boundingBoxY1"]) * sy)
             cr.stroke()
             cr.set_font_size(34)
-            cr.move_to(x + 4, max(34, y - 8))
+            cr.move_to(x + 4, max(box[1] + 34, y - 8))
             cr.show_text(str(i + 1))
-
 
 def main():
     os.environ.pop("LD_PRELOAD", None)      # only this window needs it, not what it starts

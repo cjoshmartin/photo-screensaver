@@ -16,11 +16,13 @@ Photos are checked by a vision model in [Ollama](https://ollama.com), on your co
 
 ## Keys
 
-Photos start after 2.5 minutes and change every 30 seconds. While one is showing:
+Photos start after 2.5 minutes and change every 30 seconds. Landscape photos fill the screen. Portrait photos are shown two or three side by side, each filling its column, so there are no black bars. The crop is kept on the faces. Photos too wide or too tall to fill the space without losing more than 40% are shown whole. Who is in each photo and where it was taken are shown on the photo, alternating between the bottom and the top when they are side by side.
+
+While photos are showing:
 
 | Press | Does |
 |---|---|
-| R | Reports the photo. A menu asks whether it's nudity, smoking, a middle finger, a document or card, or a person to rename or hide |
+| R | Reports a photo. With photos side by side, it first asks which one (1, 2 or 3, or the arrows). Then a menu asks whether it's nudity, smoking, a middle finger, a document or card, or a person to rename or hide |
 | U | Undoes the last report |
 | Left, Right | Previous and next photo |
 | Anything else, or the mouse | Closes the screensaver |
@@ -125,7 +127,7 @@ These are in `~/.config/photo-screensaver/config.json`. The installer never over
 | `vision_model` | The Ollama model. Changing it rechecks every photo |
 | `idle_seconds` | How long before photos start |
 | `slide_seconds` | How long each photo stays up |
-| `show_names` | Shows who's in the photo, in the bottom left corner |
+| `show_names` | Shows who's in each photo, on the photo |
 | `show_place` | Shows the town where it was taken, if the photo has a location |
 | `clock_format` | The time, in the bottom right corner. `%H:%M` is 24-hour, and empty turns it off |
 | `favor_recent_days` | How old a photo is when it comes up half as often as a new one. `0` treats all ages alike |
